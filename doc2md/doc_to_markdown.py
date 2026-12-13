@@ -13,6 +13,7 @@ import errno
 import fcntl
 import hashlib
 import argparse
+import threading
 import contextlib
 import warnings
 import subprocess
@@ -36,6 +37,16 @@ DOCLING_API = "http://localhost:5001"
 CONVERT_TIMEOUT = int(os.environ.get("DOC2MD_TIMEOUT", "1800"))
 OLLAMA_API = "http://localhost:11434"
 OLLAMA_MODEL = os.environ.get("DOC2MD_OLLAMA_MODEL", "qwen3:4b")
+
+# Laya: lokales 322M-Klassifikationsmodell, das das Frontmatter-Feld 'category'
+# als VORSCHLAG vorbelegt (0,89 Treffer auf echten Konvertaten, Mistral Vibe
+# 2026-09-27). Läuft nur, wenn der Interpreter existiert — sonst bleibt category
+# leer wie bisher. Mit DOC2MD_LAYA_PY="" lässt es sich abschalten. Bewusst NICHT
+# für PII-Erkennung eingesetzt: dafür war Laya nicht besser als ein Münzwurf.
+LAYA_PY = os.environ.get(
+    "DOC2MD_LAYA_PY",
+    str(Path.home() / ".local" / "share" / "laya-lab" / "venv" / "bin" / "python"))
+LAYA_HELPER = Path(__file__).resolve().with_name("laya_category.py")
 
 # Deterministic PII patterns — the RELIABLE anonymization floor (whole document).
 # Namen stehen nicht hier: Regex erkennt sie nicht, das LLM liefert sie best-effort.
@@ -227,8 +238,14 @@ def ollama_person_names(text: str, model: str = OLLAMA_MODEL) -> list:
     """
     names = []
     step = _NAME_CHUNK - _NAME_OVERLAP
-    for start in range(0, max(len(text), 1), step):
+    total = max(1, -(-len(text) // step))
+    for i, start in enumerate(range(0, max(len(text), 1), step), 1):
         chunk = text[start:start + _NAME_CHUNK]
+        # Fortschritt pro Chunk: ein tabellenlastiges XLSX blaeht sich auf >200k
+        # Zeichen Markdown auf, und 60+ Chunks laufen je ~20-30 s — ohne diese
+        # Zeile wirkt der Lauf abgebrochen und der Shortcut wird nochmal gedrueckt.
+        if total > 1:
+            print(f"   🔒 Namenserkennung via {model}: Chunk {i}/{total}")
         prompt = (
             "Extrahiere ALLE Personennamen aus dem Text: volle Namen, aber auch "
             "einzeln stehende Nachnamen oder Vornamen (z. B. nach Herr/Frau). "
@@ -380,6 +397,85 @@ def ollama_tags(text: str, filename: str = "", model: str = OLLAMA_MODEL) -> lis
     except (requests.RequestException, KeyError, ValueError) as e:
         print(f"⚠️  Ollama-Tagging übersprungen ({model}): {e}", file=sys.stderr)
         return []
+
+
+# ── Laya-Helferprozess für die Category-Vorbelegung ─────────────────────
+# Einmal starten, für jede Datei wiederverwenden: der Modell-Ladevorgang
+# (25–35 s) fällt so nur einmal pro Lauf an, nicht einmal pro Datei. Geht der
+# Helfer kaputt oder fehlt er, fällt das still auf eine leere category zurück
+# — der Zustand von vor dieser Funktion. Er darf nie die Konvertierung blockieren.
+
+_laya = {"proc": None, "broken": False}
+
+
+def _laya_readline(proc, timeout):
+    """Liest eine Zeile vom Helfer, höchstens `timeout` Sekunden. None bei Timeout."""
+    line = [None]
+
+    def reader():
+        try:
+            line[0] = proc.stdout.readline()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout)
+    return line[0]
+
+
+def _laya_start():
+    proc = _laya["proc"]
+    if proc is not None or _laya["broken"]:
+        return proc
+    if not LAYA_PY or not Path(LAYA_PY).exists() or not LAYA_HELPER.exists():
+        return None
+    try:
+        proc = subprocess.Popen(
+            [LAYA_PY, str(LAYA_HELPER)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        _laya["broken"] = True
+        return None
+    # Der Helfer meldet sich erst, wenn das Modell geladen ist (25–35 s).
+    line = _laya_readline(proc, 120)
+    ok = False
+    try:
+        ok = bool(json.loads(line).get("ready"))
+    except (ValueError, AttributeError):
+        pass
+    if not ok:
+        print("⚠️  Laya-Modell nicht ladbar — category bleibt leer", file=sys.stderr)
+        proc.kill()
+        _laya["broken"] = True
+        return None
+    _laya["proc"] = proc
+    return proc
+
+
+def laya_category(text: str):
+    """Kategorie-Vorschlag fürs Frontmatter (z. B. 'rechnung') oder None."""
+    proc = _laya_start()
+    if proc is None:
+        return None
+    try:
+        proc.stdin.write(json.dumps({"text": text}) + "\n")
+        proc.stdin.flush()
+    except OSError:
+        _laya["broken"] = True
+        return None
+    line = _laya_readline(proc, 120)
+    if line is None:
+        print("⚠️  Laya-Helfer antwortet nicht — category bleibt leer", file=sys.stderr)
+        proc.kill()
+        _laya["broken"] = True
+        return None
+    try:
+        return json.loads(line).get("category")
+    except ValueError:
+        _laya["broken"] = True
+        return None
 
 
 ANON_URL = os.environ.get("DOC2MD_ANON_URL", "http://localhost:8787")
@@ -698,8 +794,10 @@ FIELD_HINTS = {
 }
 
 
-def create_frontmatter(metadata: dict) -> str:
-    """Create YAML frontmatter."""
+def create_frontmatter(metadata: dict, comments: dict = None) -> str:
+    """Create YAML frontmatter. `comments` hängt an nicht-leere Felder einen
+    Inline-Kommentar, z. B. den Hinweis, dass category nur ein Vorschlag ist."""
+    comments = comments or {}
     lines = ["---"]
     for key, value in metadata.items():
         if isinstance(value, list):
@@ -708,7 +806,8 @@ def create_frontmatter(metadata: dict) -> str:
             comment = FIELD_HINTS.get(key)
             lines.append(f"{key}:" + (f"  # {comment}" if comment else ""))
         else:
-            lines.append(f"{key}: {value}")
+            comment = comments.get(key)
+            lines.append(f"{key}: {value}" + (f"  # {comment}" if comment else ""))
     lines.append("---\n")
     return "\n".join(lines)
 
@@ -730,6 +829,14 @@ def process_file(input_file: Path, pii_mode: str = "off", do_tags: bool = False,
         markdown_content = convert_document(input_file, force_ocr=force_ocr,
                                             describe_images=describe_images)
 
+        # Category-Vorbelegung als überschreibbarer Vorschlag (lokal, via Laya).
+        comments = {}
+        category = laya_category(markdown_content)
+        if category:
+            metadata["category"] = category
+            comments["category"] = "Laya-Vorschlag — bei Bedarf überschreiben"
+            print(f"   🗂  category: {category} (Laya-Vorschlag)")
+
         # Optional local-only steps (all local, nothing leaves the machine).
         # Reihenfolge ist bewusst: PII ZUERST, dann taggen — so sieht das Tagging-Modell
         # nur den bereits maskierten Text und kein echter Name kann in einen Tag lecken.
@@ -746,7 +853,7 @@ def process_file(input_file: Path, pii_mode: str = "off", do_tags: bool = False,
             print(f"   🏷  {len(tags)} Tags: {', '.join(tags) if tags else '—'}")
 
         # Create frontmatter
-        frontmatter = create_frontmatter(metadata)
+        frontmatter = create_frontmatter(metadata, comments)
 
         # Combine frontmatter and content
         full_content = frontmatter + markdown_content
@@ -764,10 +871,25 @@ def process_file(input_file: Path, pii_mode: str = "off", do_tags: bool = False,
                 # Getrennt von der .md ablegen. Der Pfad-Hash verhindert, dass zwei
                 # gleichnamige Dateien aus verschiedenen Ordnern sich ueberschreiben.
                 map_dir = Path(map_dir).expanduser()
-                map_dir.mkdir(parents=True, exist_ok=True)
-                os.chmod(map_dir, 0o700)
-                tag = hashlib.sha1(str(input_file.resolve()).encode()).hexdigest()[:8]
-                map_file = map_dir / f"{input_file.stem}-{tag}.pii-map.json"
+                try:
+                    map_dir.mkdir(parents=True, exist_ok=True)
+                    # chmod nur, wenn noetig: auf einem bestehenden 0700-Ordner ist
+                    # er redundant und wirft im Hintergrundkontext der Quick Action
+                    # EPERM (TCC verweigert die Metadaten-Aenderung, gemessen
+                    # 2026-09-27 — stat und hineinschreiben blieben erlaubt).
+                    if (map_dir.stat().st_mode & 0o777) != 0o700:
+                        os.chmod(map_dir, 0o700)
+                    tag = hashlib.sha1(str(input_file.resolve()).encode()).hexdigest()[:8]
+                    map_file = map_dir / f"{input_file.stem}-{tag}.pii-map.json"
+                except OSError as e:
+                    # TCC kann diesen Ordner fuer den Hintergrundprozess sperren
+                    # (EPERM, gemessen 2026-09-27: .md wurde geschrieben, der
+                    # Mapping-Ordner verweigert). Das Mapping ist der wesentliche
+                    # Teil — lieber neben der .md sichern (dort geht es nachweislich)
+                    # und laut warnen, als es still verlieren.
+                    print(f"   ⚠️  Mapping-Ordner nicht nutzbar ({e}) — "
+                          "Mapping landet neben der .md", file=sys.stderr)
+                    map_file = input_file.parent / f"{input_file.stem}.pii-map.json"
             else:
                 map_file = input_file.parent / f"{input_file.stem}.pii-map.json"
             map_file.write_text(json.dumps(pii_map, ensure_ascii=False, indent=2),
@@ -923,6 +1045,8 @@ Examples:
 
 Note: docling-serve must be running on localhost:5001
       --tags und die Namenserkennung brauchen zusaetzlich Ollama (localhost:11434)
+      Die category-Vorbelegung braucht optional das lokale Laya-Modell
+        (DOC2MD_LAYA_PY, Default ~/.local/share/laya-lab/venv/bin/python; "" = aus)
         """
     )
     parser.add_argument(

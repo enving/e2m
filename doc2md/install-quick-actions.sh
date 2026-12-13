@@ -18,8 +18,8 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 
 echo "→ Converter nach ~/.local/bin/ deployen"
 mkdir -p "$HOME/.local/bin"
-cp "$REPO/doc_to_markdown.py" "$REPO/doc_to_markdown_dialog.py" "$HOME/.local/bin/"
-chmod +x "$HOME/.local/bin/doc_to_markdown.py" "$HOME/.local/bin/doc_to_markdown_dialog.py"
+cp "$REPO/doc_to_markdown.py" "$REPO/doc_to_markdown_dialog.py" "$REPO/laya_category.py" "$HOME/.local/bin/"
+chmod +x "$HOME/.local/bin/doc_to_markdown.py" "$HOME/.local/bin/doc_to_markdown_dialog.py" "$HOME/.local/bin/laya_category.py"
 # Befehl 'doc2md' fuers Terminal — ein Skript statt eines Shell-Alias, damit es
 # in jeder Shell und fuer Coding-Agenten gleich funktioniert.
 cat > "$HOME/.local/bin/doc2md" <<'SH'
